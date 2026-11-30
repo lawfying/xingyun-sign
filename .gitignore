@@ -14,15 +14,16 @@ node_modules/
 # 数据库
 *.sqlite3
 
-# 环境变量
+# 环境变量（保留 .env.example 作为配置模板，方便他人知道需要哪些变量）
 .env
-.env.example
 
-# 模型权重（大文件，需单独下载）
-checkpoints/
+# 模型权重（大文件，需单独下载；保留目录说明文件）
+main/checkpoints/*
+!main/checkpoints/README.md
 
-# 手语视频数据集（大文件，需单独下载）
-data/
+# 手语视频数据集（大文件，需单独下载；保留目录说明文件）
+main/data/*
+!main/data/README.md
 
 # Vosk 离线语音模型（启动时自动下载）
 vosk-model-*/
