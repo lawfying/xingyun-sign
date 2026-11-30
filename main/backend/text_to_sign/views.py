@@ -479,6 +479,14 @@ Gloss 序列:"""
         if record and Path(record["video_path"]).exists():
             video_paths.append(record["video_path"])
             matched_words.append(word)
+            continue
+        # 整词不在词库时，拆成单字逐个兜底匹配（如「车辆」→「车」）
+        if len(word) > 1:
+            for ch in word:
+                r = find_video_by_gloss_word(ch, records)
+                if r and Path(r["video_path"]).exists():
+                    video_paths.append(r["video_path"])
+                    matched_words.append(ch)
 
     if not video_paths:
         return Response({

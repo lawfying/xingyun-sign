@@ -18,3 +18,7 @@ librosa>=0.10
 
 # 数值计算
 numpy>=1.24
+
+# 日语/粤语 G2P（跨语种克隆所需）
+pykakasi>=2.2
+tojyutping>=0.3

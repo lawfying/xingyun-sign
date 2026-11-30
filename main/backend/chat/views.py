@@ -160,7 +160,8 @@ def speech_to_text(request):
         pcm = wav_data[44:]
 
         rec.AcceptWaveform(pcm)
-        result = json.loads(rec.Result())
+        # FinalResult 会把结尾未断句的部分也吐出来，短录音用 Result 会得到空串
+        result = json.loads(rec.FinalResult())
         text = result.get("text", "").strip()
         return Response({"text": text})
     except Exception as e:
@@ -190,5 +191,26 @@ def _get_vosk_model():
             zf.extractall(_MODEL_DIR)
         os.remove(zip_path)
         print(f"[Vosk] 模型就绪")
-    _vosk_model = vosk.Model(model_path)
+    # Vosk 底层 C++ 在 Windows 上无法读取含中文的路径，需复制到纯英文路径再加载
+    _vosk_model = vosk.Model(_ascii_path(model_path))
     return _vosk_model
+
+
+def _ascii_path(path):
+    """返回可被 Vosk 加载的纯英文路径（原路径含非 ASCII 字符时复制一份到本地目录）"""
+    path = os.path.abspath(path)
+    if path.isascii():
+        return path
+    import shutil
+    import tempfile
+
+    for base in (os.environ.get("LOCALAPPDATA"), tempfile.gettempdir()):
+        if not base or not base.isascii():
+            continue
+        dst = os.path.join(base, "xingyun_assistant", os.path.basename(path.rstrip("\\/")))
+        if not os.path.exists(dst):
+            print(f"[Vosk] 中文路径不可用，复制模型到 {dst}")
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copytree(path, dst)
+        return dst
+    return path

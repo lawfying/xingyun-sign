@@ -47,8 +47,8 @@ CORS(app)
 # ============ 配置 ============
 
 BASE_DIR = Path(__file__).resolve().parent
-REF_AUDIO_DIR = BASE_DIR / "ref_audio"
-OUTPUT_DIR = BASE_DIR / "output"
+REF_AUDIO_DIR = Path(os.getenv("VOICE_REF_DIR", str(BASE_DIR / "ref_audio")))
+OUTPUT_DIR = Path(os.getenv("VOICE_OUTPUT_DIR", str(BASE_DIR / "output")))
 MODELS_DIR = BASE_DIR / "models"
 
 REF_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
@@ -196,7 +196,7 @@ class VoiceCloneEngine:
         idx = hash(voice_name) % len(edge_voices)
         return edge_voices[idx]
 
-    def clone_voice(self, ref_audio_path, ref_text, target_text, voice_name=None):
+    def clone_voice(self, ref_audio_path, ref_text, target_text, voice_name=None, target_lang="zh"):
         """
         零样本音色克隆
 
@@ -214,13 +214,16 @@ class VoiceCloneEngine:
             return None
 
         # 尝试调用 GPT-SoVITS 本地 API
-        gpt_sovits_api = "http://127.0.0.1:9870"
+        gpt_sovits_api = os.getenv("GPT_SOVITS_API", "http://127.0.0.1:9870")
         try:
             import requests
             # GPT-SoVITS v2 API 格式（api_v2.py）
+            # 目标文本语言：中文/四川方言/粤语走 zh，日语走 ja，英文走 en
+            lang_map = {"zh": "zh", "sc": "zh", "yue": "yue", "ja": "ja", "en": "en"}
+            text_lang = lang_map.get(target_lang, "zh")
             payload = {
                 "text": target_text,
-                "text_lang": "zh",
+                "text_lang": text_lang,
                 "ref_audio_path": ref_audio_path,
                 "prompt_text": ref_text,
                 "prompt_lang": "zh",
@@ -245,15 +248,25 @@ class VoiceCloneEngine:
             print(f"[音色克隆] API 调用失败: {e}")
 
         # Fallback: 使用 edge-tts，根据 voice_name 选择不同音色
-        return self._fallback_tts(ref_text, target_text, ref_audio_path, voice_name)
+        return self._fallback_tts(ref_text, target_text, ref_audio_path, voice_name, target_lang)
 
-    def _fallback_tts(self, ref_text, target_text, ref_audio_path, voice_name=None):
+    def _fallback_tts(self, ref_text, target_text, ref_audio_path, voice_name=None, target_lang="zh"):
         """
         降级方案：当 GPT-SoVITS 不可用时使用 edge-tts
         根据 voice_name 选择不同的 edge-tts 音色，使不同克隆音色听起来有区别
         返回合成的音频路径
         """
-        edge_voice = self._pick_edge_voice(voice_name)
+        # 四川方言没有可用的 edge-tts 音色（zh-CN-sichuan-YunxiNeural 实测返回空音频），
+        # 不能静默回退到普通话。返回 None 让上层报错，明确告知用户。
+        if target_lang == "sc":
+            print("[音色克隆] 四川方言无可用 edge-tts 音色，放弃 fallback，返回 None")
+            return None
+
+        edge_voice = {
+            "ja": "ja-JP-NanamiNeural",
+            "en": "en-US-AriaNeural",
+            "yue": "zh-HK-HiuGaaiNeural",
+        }.get(target_lang) or self._pick_edge_voice(voice_name)
         output_name = f"fallback_{uuid.uuid4().hex[:8]}.mp3"
         output_path = OUTPUT_DIR / output_name
         try:
@@ -305,12 +318,14 @@ def clone_voice():
     ref_text = ""
     target_text = ""
     voice_name = None
+    language = "zh"
 
     if request.content_type and "multipart" in request.content_type:
         # multipart 上传
         ref_text = request.form.get("ref_text", "").strip()
         target_text = request.form.get("target_text", "").strip()
         voice_name = request.form.get("voice_name", "").strip() or None
+        language = request.form.get("language", "zh").strip() or "zh"
         audio_file = request.files.get("audio")
 
         if not audio_file:
@@ -327,6 +342,7 @@ def clone_voice():
         ref_text = data.get("ref_text", "").strip()
         target_text = data.get("target_text", "").strip()
         voice_name = data.get("voice_name", "").strip() or None
+        language = (data.get("language") or "zh").strip() or "zh"
         ref_audio_path = data.get("ref_audio_path", "").strip()
         print(f"[proxy_debug] JSON body: ref_text={ref_text!r}, target_text={target_text!r}, voice_name={voice_name!r}, ref_audio_path={ref_audio_path!r}")
         if not ref_audio_path or not os.path.exists(ref_audio_path):
@@ -339,7 +355,9 @@ def clone_voice():
         return jsonify({"error": "请提供目标合成文本 (target_text)"}), 400
 
     # 执行克隆
-    output_path = engine.clone_voice(ref_audio_path, ref_text, target_text, voice_name=voice_name)
+    output_path = engine.clone_voice(
+        ref_audio_path, ref_text, target_text, voice_name=voice_name, target_lang=language
+    )
 
     if not output_path or not os.path.exists(output_path):
         return jsonify({"error": "语音合成失败"}), 500

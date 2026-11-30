@@ -1,0 +1,11 @@
+.venv
+__pycache__
+*.pyc
+.env
+.git
+checkpoints
+data
+sign_language
+backend/models
+backend/text_to_sign/index
+backend/db.sqlite3

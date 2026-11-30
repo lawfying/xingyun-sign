@@ -1,0 +1,7 @@
+venv
+GPT-SoVITS
+models
+ref_audio
+output
+__pycache__
+*.pyc

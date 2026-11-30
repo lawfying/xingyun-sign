@@ -232,6 +232,14 @@ export const voiceApi = {
   },
 
   /**
+   * 试听音色
+   * POST /api/voice/preview { voice }
+   */
+  async previewVoice(voice) {
+    return request('POST', '/voice/preview', { voice })
+  },
+
+  /**
    * 获取已保存的参考音色列表
    * GET /api/voice/references
    */

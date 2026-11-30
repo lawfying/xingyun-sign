@@ -22,6 +22,7 @@ export const GESTURE_LABELS = {
   n6: '六 6',
   stop: '停 立掌',
   good: '好 竖拇指',
+  hello: '你好',
 }
 
 function dist(a, b) {
@@ -98,6 +99,57 @@ export function recognizeHands(hands) {
   for (const h of hands) {
     const g = recognizeGesture(h)
     if (g) return g
+  }
+  return null
+}
+
+// ===== 动态手势：立掌左右摆动 → 你好 =====
+const WAVE_WINDOW = 22      // 采样帧数（约 0.7 秒）
+const WAVE_MIN_AMP = 0.05   // 水平摆动幅度（占画面宽度比例）
+const WAVE_MIN_CROSS = 2    // 越过均值线的最少次数
+let _waveXs = []
+
+// 立掌：四指伸直且并拢（与「停」的静态判定一致）
+function isOpenPalm(lm) {
+  const handScale = dist(lm[0], lm[9]) || 1
+  const tips = [8, 12, 16, 20]
+  const mcps = [5, 9, 13, 17]
+  const straight = tips.map((tip, i) => fingerStraight(lm, tip, mcps[i]))
+  if (straight.filter(Boolean).length !== 4) return false
+  let sum = 0
+  for (let i = 0; i + 1 < tips.length; i++) sum += dist(lm[tips[i]], lm[tips[i + 1]])
+  return sum / (tips.length - 1) < 0.6 * handScale
+}
+
+/**
+ * 识别「你好」：手掌左右摆动（单帧无法区分，需要短时运动轨迹）
+ * @param {Array<{x,y}>|null} lm 单手 21 点
+ * @returns {'hello'|null}
+ */
+export function recognizeWave(lm) {
+  if (!lm || lm.length < 21 || !isOpenPalm(lm)) {
+    _waveXs = []
+    return null
+  }
+  _waveXs.push((lm[0].x + lm[9].x) / 2) // 手掌中心 x
+  if (_waveXs.length > WAVE_WINDOW) _waveXs.shift()
+  if (_waveXs.length < 10) return null
+
+  const min = Math.min(..._waveXs)
+  const max = Math.max(..._waveXs)
+  if (max - min < WAVE_MIN_AMP) return null
+
+  const mean = _waveXs.reduce((a, b) => a + b, 0) / _waveXs.length
+  let cross = 0
+  let prev = 0
+  for (const v of _waveXs) {
+    const s = v > mean ? 1 : v < mean ? -1 : 0
+    if (s !== 0 && prev !== 0 && s !== prev) cross++
+    if (s !== 0) prev = s
+  }
+  if (cross >= WAVE_MIN_CROSS) {
+    _waveXs = []
+    return 'hello'
   }
   return null
 }

@@ -2,7 +2,7 @@
 import { ref, computed, watch, onBeforeUnmount, onMounted, nextTick } from 'vue'
 import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision'
 // [Demo 手势识别] 可整段删除：演示用的静态手势识别（模块见 @/utils/handGesture.js）
-import { recognizeHands, gestureLabel } from '@/utils/handGesture'
+import { recognizeHands, recognizeWave, gestureLabel } from '@/utils/handGesture'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import SaveSheet from '@/components/ui/SaveSheet.vue'
 import FolderPicker from '@/components/materials/FolderPicker.vue'
@@ -65,8 +65,20 @@ const previewVideo = ref(null)   // 预览 video 引用
 const liveGesture = ref('')
 let _gestureKey = ''
 let _gestureStreak = 0
+let _waveHoldUntil = 0
 
 function updateLiveGesture(hands) {
+  // 优先判定动态手势「你好」（立掌左右摆动），单帧静态判定无法区分
+  const wave = recognizeWave(hands && hands.length ? hands[0] : null)
+  if (wave) {
+    liveGesture.value = gestureLabel(wave)
+    _waveHoldUntil = performance.now() + 1200
+    _gestureKey = ''
+    _gestureStreak = 0
+    return
+  }
+  if (performance.now() < _waveHoldUntil) return // 「你好」结果停留 1.2 秒
+
   const g = recognizeHands(hands) // 返回手势 key 或 null
   if (g === _gestureKey) {
     _gestureStreak++
@@ -436,17 +448,22 @@ async function compose() {
   audioPlaying.value = false
   audioCurrentTime.value = '0:00'
   try {
-    // 中文 + 克隆音色 → 使用 dub-v2 API
-    if (selectedLang.value === 'zh' && isClonedVoice.value) {
+    // 中文 / 四川方言 / 日语 / 粤语 / 英语 + 克隆音色 → 使用 dub-v2 API（跨语种克隆）
+    // 四川方言未选克隆音色时，自动使用内置四川话音色
+    const BUILTIN_SICHUAN = '四川话'
+    const useClone = isClonedVoice.value || selectedLang.value === 'sc'
+    if (['zh', 'sc', 'ja', 'yue', 'en'].includes(selectedLang.value) && useClone) {
+      const voiceName =
+        selectedLang.value === 'sc' && !isClonedVoice.value ? BUILTIN_SICHUAN : selectedVoice.value
       const res = await voiceApi.dubWithClone(
         translation.value,
-        'zh',
-        selectedVoice.value
+        selectedLang.value,
+        voiceName
       )
       audioUrl.value = res.audio_url || ''
       audioDuration.value = res.duration || 0
       dubbed.value = true
-      showToast(`已合成配音（${selectedVoice.value} 克隆音色）`)
+      showToast(`已合成配音（${voiceName} 音色）`)
     } else {
       const res = await videoApi.dubVideo(translation.value, selectedLang.value)
       audioUrl.value = res.audio_url || ''
@@ -454,8 +471,8 @@ async function compose() {
       dubbed.value = true
       showToast(`已合成配音（${langLabel(selectedLang.value)}）`)
     }
-  } catch {
-    showToast('合成失败，请重试')
+  } catch (e) {
+    showToast(e?.message || '合成失败，请重试')
   } finally {
     dubbing.value = false
   }
@@ -643,11 +660,13 @@ onBeforeUnmount(() => {
       </div>
       <p class="dub-hint">
         {{
-          selectedLang === 'zh'
-            ? isClonedVoice
-              ? `中文将使用克隆音色「${selectedVoice}」合成`
-              : `中文将使用语音库声音：${selectedVoice}`
-            : `将以 ${langLabel(selectedLang)} 生成配音`
+          isClonedVoice && ['zh', 'sc', 'ja', 'yue', 'en'].includes(selectedLang)
+            ? `${langLabel(selectedLang)}将使用克隆音色「${selectedVoice}」合成`
+            : selectedLang === 'sc'
+              ? '四川方言将使用内置四川话音色合成'
+              : selectedLang === 'zh'
+                ? `中文将使用语音库声音：${selectedVoice}`
+                : `将以 ${langLabel(selectedLang)} 生成配音`
         }}
       </p>
     </div>

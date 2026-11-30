@@ -354,7 +354,7 @@ def locate_gloss_in_video(model, video_path, target_word, word2idx, device, fram
     # 5. 提取目标词在每个时间步的概率
     actual_len = lgt[0].item() if isinstance(lgt, list) else lgt.item()
     target_log_probs = probs[:actual_len, 0, word_idx]  # (T',)
-    target_probs = torch.exp(target_log_probs).cpu().numpy()
+    target_probs = torch.exp(target_log_probs).float().cpu().numpy()
 
     # 6. 动态阈值（mean + 0.5*std，至少保留 top 10% 的步）
     mean = target_probs.mean()

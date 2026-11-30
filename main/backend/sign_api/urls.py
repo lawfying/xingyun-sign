@@ -16,6 +16,7 @@ urlpatterns = [
     path("voice/references", views.list_voice_references, name="list_voice_references"),
     path("voice/references/<str:voice_name>", views.delete_voice_reference, name="delete_voice_reference"),
     path("voice/audio/<str:voice_name>/<str:filename>", views.serve_voice_audio, name="serve_voice_audio"),
+    path("voice/preview", views.preview_voice, name="preview_voice"),
     # 手语斩词库（背词模块）
     path("vocab/list", views.list_sign_words, name="list_sign_words"),
     path("vocab/<int:pk>/", views.get_sign_word, name="get_sign_word"),

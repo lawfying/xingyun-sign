@@ -1,0 +1,85 @@
+services:
+  backend:
+    build: ./main
+    container_name: xingyun-backend
+    environment:
+      DJANGO_ALLOWED_HOSTS: "*"
+      CLONE_SERVER_URL: http://voice-proxy:9880
+      VOICE_REF_DIR: /shared/ref_audio
+      HF_HUB_OFFLINE: "1"
+    volumes:
+      - ./main/.env:/app/main/.env:ro
+      - ./main/data:/app/main/data
+      - ./main/checkpoints:/app/main/checkpoints:ro
+      - ./main/backend/models:/app/main/backend/models
+      - ./main/backend/text_to_sign/index:/app/main/backend/text_to_sign/index
+      - ./main/backend/db.sqlite3:/app/main/backend/db.sqlite3
+      - ref-audio:/shared/ref_audio
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.create_connection(('127.0.0.1',8000),2); s.close()"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 120s
+    restart: unless-stopped
+
+  frontend:
+    build: ./main/sign_language
+    container_name: xingyun-frontend
+    environment:
+      DOCKER: "1"
+      VITE_PROXY_TARGET: http://backend:8000
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "5173:5173"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5173').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  sovits:
+    build: ./voice_clone_server/GPT-SoVITS
+    container_name: xingyun-sovits
+    volumes:
+      - ./voice_clone_server/GPT-SoVITS/GPT_SoVITS/pretrained_models:/app/GPT-SoVITS/GPT_SoVITS/pretrained_models:ro
+    expose:
+      - "9870"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.create_connection(('127.0.0.1',9870),2); s.close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 40
+      start_period: 300s
+    restart: unless-stopped
+
+  voice-proxy:
+    build:
+      context: ./voice_clone_server
+      dockerfile: Dockerfile.proxy
+    container_name: xingyun-voice-proxy
+    environment:
+      GPT_SOVITS_API: http://sovits:9870
+      VOICE_REF_DIR: /shared/ref_audio
+    volumes:
+      - ref-audio:/shared/ref_audio
+      - ./voice_clone_server/output:/app/voice_clone_server/output
+    depends_on:
+      sovits:
+        condition: service_healthy
+    ports:
+      - "9880:9880"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9880/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+volumes:
+  ref-audio:

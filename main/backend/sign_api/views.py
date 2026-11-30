@@ -234,7 +234,6 @@ def _generate_stream(text):
         results = searcher.search(text, top_k=5)
         top_record = results[0]["record"]
         top_score = results[0]["score"]
-        top_rejected = False
 
         if top_score >= SIMILARITY_THRESHOLD:
             yield event({"progress": 30, "status": "DeepSeek 语义确认中..."})
@@ -250,7 +249,6 @@ def _generate_stream(text):
                     "method": "retrieval",
                 })
                 return
-            top_rejected = True
 
         yield event({"progress": 40, "status": "尝试 DeepSeek 改写..."})
 
@@ -338,36 +336,32 @@ Gloss 序列:"""
         except Exception:
             pass
 
-        # ===== 全部检索失败 → 拼接兜底，无近似返回 =====
-        if top_rejected:
-            yield event({"progress": 40, "status": "最佳匹配语义不符，正在尝试视频拼接..."})
-            try:
-                import json as _json_mod
-                from urllib.request import Request as _URLReq, urlopen as _urlopen
-                _payload = _json_mod.dumps({"text": text, "stitch": True}).encode("utf-8")
-                _req = _URLReq("http://127.0.0.1:8000/api/text-to-sign/stitch/",
-                              data=_payload, method="POST")
-                _req.add_header("Content-Type", "application/json")
-                with _urlopen(_req, timeout=120) as _resp:
-                    _result = _json_mod.loads(_resp.read().decode("utf-8"))
-                if _result.get("video_url"):
-                    yield event({"progress": 80, "status": "即将完成..."})
-                    yield event({
-                        "progress": 100, "status": "完成!", "type": "result",
-                        "videoUrl": _result["video_url"],
-                        "chinese_text": _result.get("chinese_text", text),
-                        "gloss_text": _result.get("gloss_text", ""),
-                        "similarity": 0,
-                        "method": "stitch",
-                    })
-                    return
-            except Exception:
-                pass
-            yield event({"progress": 100, "status": "暂无手语片段", "type": "error",
-                         "error": f"目前手语库中没有与「{text}」匹配的手语片段"})
-            return
+        # ===== 全部检索失败 → 按词分段拼接兜底 =====
+        yield event({"progress": 40, "status": "未找到整句匹配，正在按词拼接手语片段..."})
+        try:
+            import json as _json_mod
+            from urllib.request import Request as _URLReq, urlopen as _urlopen
+            _payload = _json_mod.dumps({"text": text, "stitch": True}).encode("utf-8")
+            _req = _URLReq("http://127.0.0.1:8000/api/text-to-sign/stitch/",
+                          data=_payload, method="POST")
+            _req.add_header("Content-Type", "application/json")
+            with _urlopen(_req, timeout=120) as _resp:
+                _result = _json_mod.loads(_resp.read().decode("utf-8"))
+            if _result.get("video_url"):
+                yield event({"progress": 80, "status": "即将完成..."})
+                yield event({
+                    "progress": 100, "status": "完成!", "type": "result",
+                    "videoUrl": _result["video_url"],
+                    "chinese_text": _result.get("chinese_text", text),
+                    "gloss_text": _result.get("gloss_text", ""),
+                    "similarity": 0,
+                    "method": "stitch",
+                })
+                return
+        except Exception:
+            pass
 
-        # 未被拒绝但匹配度不够 → 不返回近似结果
+        # 分段拼接也失败 → 无匹配
         yield event({"progress": 100, "status": "暂无手语片段", "type": "error",
                      "error": f"目前手语库中没有与「{text}」匹配的手语片段"})
         return
@@ -559,7 +553,16 @@ os.makedirs(DUB_DIR, exist_ok=True)
 _DUB_VOICES = {
     "zh": "zh-CN-XiaoxiaoNeural",
     "en": "en-US-AriaNeural",
-    "yue": "zh-HK-HiuGaaiNeural",  # 粤语
+    "ja": "ja-JP-NanamiNeural",          # 日语
+    "yue": "zh-HK-HiuGaaiNeural",        # 粤语
+    # "sc" 无可用 edge-tts 音色（zh-CN-sichuan-YunxiNeural 实测返回空音频），
+    # 四川方言必须走 GPT-SoVITS 音色克隆链路，不能回退到普通话
+}
+
+# 需要先翻译成目标语言的语种；方言不翻译，直接把原文交给方言发音人朗读
+_TRANSLATE_LANGS = {
+    "en": "英文",
+    "ja": "日语",
 }
 
 
@@ -586,6 +589,212 @@ def _pick_edge_voice_for_clone(voice_name):
     return edge_voices[idx]
 
 
+_SAPI_SCRIPT = r"""
+Add-Type -AssemblyName System.Speech
+$s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+try { $s.SelectVoice($args[1]) } catch {
+  $v = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Culture.Name -like 'zh*' } | Select-Object -First 1
+  if ($v) { try { $s.SelectVoice($v.VoiceInfo.Name) } catch {} }
+}
+$s.Rate = [int]$args[2]
+$text = Get-Content -LiteralPath $args[0] -Raw -Encoding UTF8
+$s.SetOutputToWaveFile($args[3])
+$s.Speak($text)
+$s.Dispose()
+"""
+
+
+def _sapi_tts(text, out_path, language="zh", rate=0, voice_name=None):
+    """离线兜底：调用 Windows 自带 SAPI 合成 WAV（edge-tts 不可用时）"""
+    import subprocess
+    import tempfile
+
+    # 本机 SAPI 只装了中文和英文发音人，其他语种直接返回失败
+    if language not in ("zh", "sc", "yue", "en"):
+        return False
+
+    out_path = Path(out_path).with_suffix(".wav")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if voice_name is None:
+        voice_name = "Microsoft Huihui Desktop" if language in ("zh", "sc", "yue") else "Microsoft Zira Desktop"
+
+    tmpdir = Path(tempfile.mkdtemp(prefix="sapi_"))
+    txt_file = tmpdir / "text.txt"
+    ps1_file = tmpdir / "tts.ps1"
+    txt_file.write_text(text, encoding="utf-8")
+    ps1_file.write_text(_SAPI_SCRIPT, encoding="utf-8")
+
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-File", str(ps1_file), str(txt_file), voice_name, str(rate), str(out_path)],
+            capture_output=True, timeout=120,
+        )
+        if result.returncode != 0:
+            print("[sapi_tts] 失败:", result.stderr.decode("utf-8", "ignore")[:300])
+        return out_path.exists() and out_path.stat().st_size > 1000
+    except Exception as e:
+        print(f"[sapi_tts] 异常: {e}")
+        return False
+    finally:
+        import shutil
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def _rebuild_builtin_sichuan(target_dir):
+    """
+    自动重建内置四川话参考音色：从 HuggingFace 下载公开四川话语料，
+    转码为 16kHz PCM16 WAV，并用 Vosk 识别出准确 transcript。
+    成功返回 target_dir，失败返回 None。
+    """
+    import urllib.request as _urlreq
+    import tempfile as _tmp
+    import soundfile as _sf
+
+    # 公开四川话语料候选链接（按可下载性排序：国内镜像优先）
+    _CANDIDATES = [
+        # hf-mirror 国内镜像（实测可下载）
+        "https://hf-mirror.com/datasets/MagicDataTech/magicdata-dialect-sichuanese-tts-lite/resolve/main/Sichuan%20Dialect%20Speech%20Corpus%20for%20TTS/wav/1776909066881_g4plqjyx_32946.wav",
+        "https://hf-mirror.com/datasets/MagicDataTech/magicdata-dialect-sichuanese-tts-lite/resolve/main/Sichuan%20Dialect%20Speech%20Corpus%20for%20TTS/wav/1776909066881_g4plqjyx_32947.wav",
+        "https://hf-mirror.com/datasets/MagicDataTech/magicdata-dialect-sichuanese-tts-lite/resolve/main/Sichuan%20Dialect%20Speech%20Corpus%20for%20TTS/wav/1776909066881_g4plqjyx_32948.wav",
+        "https://hf-mirror.com/datasets/MagicDataTech/magicdata-dialect-sichuanese-tts-lite/resolve/main/Sichuan%20Dialect%20Speech%20Corpus%20for%20TTS/wav/1776909066881_g4plqjyx_32949.wav",
+        # HuggingFace 原版（国内网络可能超时）
+        "https://huggingface.co/datasets/MagicDataTech/magicdata-dialect-sichuanese-tts-lite/resolve/main/Sichuan%20Dialect%20Speech%20Corpus%20for%20TTS/wav/1776909066881_g4plqjyx_32946.wav",
+        "https://huggingface.co/datasets/MagicDataTech/magicdata-dialect-sichuanese-tts-lite/resolve/main/Sichuan%20Dialect%20Speech%20Corpus%20for%20TTS/wav/1776909066881_g4plqjyx_32947.wav",
+    ]
+
+    raw_data = None
+    for url in _CANDIDATES:
+        try:
+            req = _urlreq.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with _urlreq.urlopen(req, timeout=30) as resp:
+                raw_data = resp.read()
+            if len(raw_data) >= 10000:
+                print(f"[四川话音色] 下载成功: {len(raw_data)} bytes")
+                break
+            raw_data = None
+        except Exception as e:
+            print(f"[四川话音色] 下载失败: {url[:60]}... {e}")
+
+    if not raw_data:
+        print("[四川话音色] 所有下载链接均失败")
+        return None
+
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as tf:
+            tf.write(raw_data)
+            tmp_wav = tf.name
+
+        data, sr = _sf.read(tmp_wav)
+        if data.ndim > 1:
+            data = data.mean(axis=1)
+
+        # 重采样到 16kHz
+        if sr != 16000:
+            try:
+                import librosa
+                data = librosa.resample(data, orig_sr=sr, target_sr=16000)
+            except Exception:
+                from scipy.signal import resample as _resample
+                n = int(len(data) * 16000 / sr)
+                data = _resample(data, n)
+            sr = 16000
+
+        dur = len(data) / sr
+        # 截取中间 3~10 秒的片段
+        if dur > 10:
+            start = int((dur - 7) / 2 * sr)  # 取中间 7 秒
+            data = data[start : start + int(7 * sr)]
+        elif dur < 3:
+            print(f"[四川话音色] 音频太短 ({dur:.1f}s)，跳过")
+            os.remove(tmp_wav)
+            return None
+
+        os.makedirs(target_dir, exist_ok=True)
+        ref_path = os.path.join(target_dir, "reference.wav")
+        _sf.write(ref_path, data, sr, subtype="PCM_16")
+
+        # 用 Vosk 识别准确 transcript（sc 虽为方言，但识别模型仍能较好覆盖）
+        transcript = ""
+        try:
+            import json as _json
+            from chat.views import _get_vosk_model
+            model = _get_vosk_model()
+            import wave as _wave
+            with _wave.open(ref_path, "rb") as wf:
+                raw_pcm = wf.readframes(wf.getnframes())
+            import vosk as _vosk
+            rec = _vosk.KaldiRecognizer(model, 16000)
+            rec.AcceptWaveform(raw_pcm)
+            res = _json.loads(rec.FinalResult())
+            transcript = res.get("text", "").strip()
+        except Exception as e:
+            print(f"[四川话音色] transcript 识别失败: {e}")
+
+        if not transcript:
+            transcript = "今天天气好得很，我们一起出去耍嘛。"  # fallback
+
+        with open(os.path.join(target_dir, "transcript.txt"), "w", encoding="utf-8") as f:
+            f.write(transcript)
+
+        print(f"[四川话音色] ✓ 重建成功: dur={len(data)/sr:.1f}s, transcript={transcript}")
+        os.remove(tmp_wav)
+        return target_dir
+
+    except Exception as e:
+        print(f"[四川话音色] 重建异常: {e}")
+        import traceback
+        traceback.print_exc()
+        return None
+
+
+def _wav_seconds(path):
+    """读取 WAV 精确时长（秒），失败返回 None"""
+    try:
+        import wave
+        with wave.open(str(path), "rb") as wf:
+            return wf.getnframes() / wf.getframerate()
+    except Exception:
+        return None
+
+
+def _audio_duration(path):
+    """获取音频时长（秒）"""
+    path = Path(path)
+    if path.suffix.lower() == ".wav":
+        try:
+            import wave
+            with wave.open(str(path), "rb") as wf:
+                return int(wf.getnframes() / wf.getframerate())
+        except Exception:
+            return 0
+    try:
+        from mutagen.mp3 import MP3
+        return int(MP3(str(path)).info.length)
+    except Exception:
+        return 0
+
+
+def _ensure_loudness(path, target_peak=0.94):
+    """把合成音频响度归一化到接近满幅，解决声音偏小的问题"""
+    import numpy as np
+    import soundfile as sf
+
+    path = Path(path)
+    try:
+        data, sr = sf.read(str(path), always_2d=False)
+        if data.size == 0:
+            return
+        peak = float(np.max(np.abs(data)))
+        if peak < 0.02 or peak >= target_peak:
+            return
+        data = data * (target_peak / peak)
+        fmt = "MP3" if path.suffix.lower() == ".mp3" else "WAV"
+        sf.write(str(path), data, sr, format=fmt)
+    except Exception as e:
+        print(f"[loudness] 跳过 {path.name}: {e}")
+
+
 @api_view(["POST"])
 def dub_video(request):
     """
@@ -606,11 +815,10 @@ def dub_video(request):
     import asyncio
     import edge_tts
 
-    # 跨语言翻译
+    # 跨语言翻译（方言不翻译，直接交给方言发音人朗读）
     target_text = text
-    if language != "zh":
-        lang_names = {"en": "英文", "yue": "粤语", "ja": "日语"}
-        lang_label = lang_names.get(language, language)
+    if language in _TRANSLATE_LANGS:
+        lang_label = _TRANSLATE_LANGS[language]
         translate_prompt = f"将以下中文翻译成{lang_label}，只输出翻译结果：\n{text}"
         try:
             target_text = _call_deepseek(
@@ -629,15 +837,28 @@ def dub_video(request):
     try:
         asyncio.run(edge_tts.Communicate(target_text, voice).save(str(audio_path)))
     except Exception as e:
-        return Response({"error": f"语音合成失败: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        edge_err = e
+        # 方言发音人不可用时退回标准普通话；其他语种不退回中文
+        if voice.startswith("zh-"):
+            try:
+                asyncio.run(
+                    edge_tts.Communicate(target_text, "zh-CN-XiaoxiaoNeural").save(str(audio_path))
+                )
+            except Exception as e2:
+                edge_err = e2
+        # edge-tts 整体不可用（网络受限）→ 用 Windows 自带语音离线合成
+        offline_name = f"dub_{safe}_{language}_{int(time_mod.time())}.wav"
+        offline_path = DUB_DIR / offline_name
+        if not _sapi_tts(target_text, offline_path, language):
+            return Response(
+                {"error": f"语音合成失败: {str(edge_err)}"},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+        audio_name = offline_name
+        audio_path = offline_path
 
-    # 获取音频时长
-    duration = 0
-    try:
-        from mutagen.mp3 import MP3
-        duration = int(MP3(str(audio_path)).info.length)
-    except Exception:
-        pass
+    _ensure_loudness(audio_path)
+    duration = _audio_duration(audio_path)
 
     audio_url = f"/api/video/dub-audio/{audio_name}"
     return Response({"audio_url": audio_url, "duration": duration})
@@ -653,6 +874,15 @@ def serve_dub_audio(request, filename):
     if not audio_path.exists():
         raise Http404("配音文件不存在")
 
+    _MIME = {
+        ".wav": "audio/wav",
+        ".mp3": "audio/mpeg",
+        ".m4a": "audio/mp4",
+        ".ogg": "audio/ogg",
+        ".webm": "audio/webm",
+    }
+    mime = _MIME.get(audio_path.suffix.lower(), "application/octet-stream")
+
     file_size = audio_path.stat().st_size
     range_header = request.META.get("HTTP_RANGE", "")
 
@@ -665,7 +895,7 @@ def serve_dub_audio(request, filename):
             with open(audio_path, "rb") as f:
                 f.seek(start)
                 data = f.read(length)
-            resp = HttpResponse(data, status=206, content_type="audio/mpeg")
+            resp = HttpResponse(data, status=206, content_type=mime)
             resp["Content-Range"] = f"bytes {start}-{end}/{file_size}"
             resp["Content-Length"] = str(length)
             resp["Accept-Ranges"] = "bytes"
@@ -675,7 +905,7 @@ def serve_dub_audio(request, filename):
     # 不支持 Range 请求或不符合条件时，直接返回全部数据
     with open(audio_path, "rb") as f:
         data = f.read()
-    resp = HttpResponse(data, content_type="audio/mpeg")
+    resp = HttpResponse(data, content_type=mime)
     resp["Content-Length"] = str(file_size)
     resp["Access-Control-Allow-Origin"] = "*"
     resp["Content-Disposition"] = f'inline; filename="{filename}"'
@@ -687,8 +917,8 @@ def serve_dub_audio(request, filename):
 import uuid as uuid_mod
 from urllib.parse import quote
 
-VOICE_REF_DIR = BASE_DIR.parent / "voice_clone_server" / "ref_audio"
-CLONE_SERVER_URL = "http://127.0.0.1:9880"
+VOICE_REF_DIR = Path(os.getenv("VOICE_REF_DIR", str(BASE_DIR.parent / "voice_clone_server" / "ref_audio")))
+CLONE_SERVER_URL = os.getenv("CLONE_SERVER_URL", "http://127.0.0.1:9880")
 
 
 @api_view(["POST"])
@@ -721,6 +951,16 @@ def upload_voice_reference(request):
     with open(audio_path, "wb") as f:
         for chunk in audio_file.chunks():
             f.write(chunk)
+
+    # GPT-SoVITS 要求参考音频 3~10 秒
+    if audio_path.suffix.lower() == ".wav":
+        secs = _wav_seconds(audio_path)
+        if secs is not None and (secs < 3 or secs > 10):
+            audio_path.unlink(missing_ok=True)
+            return Response(
+                {"error": f"参考音频需 3~10 秒（当前 {secs:.1f} 秒），请重新录制"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
     # 保存文本
     with open(voice_dir / "transcript.txt", "w", encoding="utf-8") as f:
@@ -771,11 +1011,23 @@ def list_voice_references(request):
 @api_view(["GET"])
 def serve_voice_audio(request, voice_name, filename):
     """提供参考音频文件"""
+    from django.http import FileResponse, Http404
+
     audio_path = VOICE_REF_DIR / voice_name / filename
     if not audio_path.exists():
         raise Http404("音频文件不存在")
 
-    resp = FileResponse(open(audio_path, "rb"))
+    _MIME = {
+        ".wav": "audio/wav",
+        ".mp3": "audio/mpeg",
+        ".m4a": "audio/mp4",
+        ".ogg": "audio/ogg",
+        ".webm": "audio/webm",
+    }
+    content_type = _MIME.get(audio_path.suffix.lower(), "application/octet-stream")
+
+    resp = FileResponse(open(audio_path, "rb"), content_type=content_type)
+    resp["Content-Length"] = str(audio_path.stat().st_size)
     resp["Access-Control-Allow-Origin"] = "*"
     return resp
 
@@ -805,6 +1057,69 @@ def _notify_clone_server(voice_name):
         pass  # 克隆服务器未启动不影响主流程
 
 
+# 系统内置音色的试听映射（前端占位音色名 → edge-tts 发音人）
+_PREVIEW_EDGE_VOICES = {
+    "声音 1": "zh-CN-XiaoxiaoNeural",
+    "声音 2": "zh-CN-YunxiNeural",
+    "声音 3": "zh-CN-XiaoyiNeural",
+}
+_PREVIEW_TEXT = "你好，我是这个音色，很高兴为你配音。"
+
+
+@api_view(["POST"])
+def preview_voice(request):
+    """试听音色：克隆音色直接返回参考音频，系统音色用 edge-tts 合成短句"""
+    voice_name = request.data.get("voice", "").strip()
+    if not voice_name:
+        return Response({"error": "请提供音色名称"}, status=status.HTTP_400_BAD_REQUEST)
+
+    # 克隆音色 → 直接返回上传的参考音频，无需合成
+    voice_dir = VOICE_REF_DIR / voice_name
+    if voice_dir.exists():
+        for ext in (".wav", ".mp3", ".m4a", ".ogg", ".webm"):
+            candidates = list(voice_dir.glob(f"*{ext}"))
+            if candidates:
+                return Response({
+                    "audio_url": f"/api/voice/audio/{voice_name}/{candidates[0].name}",
+                })
+        return Response({"error": "该音色没有参考音频"}, status=status.HTTP_404_NOT_FOUND)
+
+    # 系统音色 → edge-tts 合成固定短句，按音色缓存
+    import asyncio
+    import hashlib
+    import edge_tts
+
+    edge_voice = _PREVIEW_EDGE_VOICES.get(voice_name, "zh-CN-XiaoxiaoNeural")
+    safe = hashlib.md5(edge_voice.encode()).hexdigest()[:10]
+    audio_name = f"preview_{safe}.mp3"
+    audio_path = DUB_DIR / audio_name
+    wav_name = f"preview_{safe}.wav"
+    wav_path = DUB_DIR / wav_name
+
+    def _valid(p):
+        # 0 字节或几乎空的文件一律视为无效（edge-tts 断网时可能留下空文件）
+        return p.exists() and p.stat().st_size > 1000
+
+    if not _valid(audio_path):
+        DUB_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            asyncio.run(edge_tts.Communicate(_PREVIEW_TEXT, edge_voice).save(str(audio_path)))
+        except Exception:
+            pass
+        if not _valid(audio_path):
+            # edge-tts 不可用 → Windows 自带语音离线合成（不同音色用不同语速区分）
+            if audio_path.exists():
+                audio_path.unlink()
+            rate = {"声音 1": 0, "声音 2": -2, "声音 3": 2}.get(voice_name, 0)
+            if not _valid(wav_path) and not _sapi_tts(_PREVIEW_TEXT, wav_path, "zh", rate=rate):
+                return Response(
+                    {"error": "试听合成失败，请检查网络"},
+                    status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                )
+            return Response({"audio_url": f"/api/video/dub-audio/{wav_name}"})
+    return Response({"audio_url": f"/api/video/dub-audio/{audio_name}"})
+
+
 @api_view(["POST"])
 def dub_video_v2(request):
     """
@@ -827,7 +1142,12 @@ def dub_video_v2(request):
 
     if voice_name:
         voice_dir = VOICE_REF_DIR / voice_name
-        if voice_dir.exists():
+
+        # 内置四川话音色：缺失时尝试自动重建（从 HuggingFace 下载公开四川话语料）
+        if voice_name == "四川话" and not voice_dir.exists():
+            voice_dir = _rebuild_builtin_sichuan(voice_dir)
+
+        if voice_dir and voice_dir.exists():
             audio_files = list(voice_dir.glob("*.*"))
             transcript_file = voice_dir / "transcript.txt"
 
@@ -840,7 +1160,27 @@ def dub_video_v2(request):
                 ref_text = transcript_file.read_text(encoding="utf-8").strip()
 
             if ref_audio_path and ref_text:
+                # 参考音频时长不符合要求时明确报错，避免静默回退成普通话
+                if ref_audio_path.lower().endswith(".wav"):
+                    secs = _wav_seconds(ref_audio_path)
+                    if secs is not None and (secs < 3 or secs > 10):
+                        return Response(
+                            {"error": f"音色「{voice_name}」的参考音频为 {secs:.1f} 秒，需 3~10 秒，请重新录制"},
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
                 use_clone = True
+            elif voice_name == "四川话":
+                # 目录存在但参考音频/transcript 缺失（重建只创建了空目录）
+                return Response(
+                    {"error": "内置四川话音色暂未就绪（网络不可用），请稍后重试或手动录制一段四川话音色"},
+                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
+        elif voice_name == "四川话":
+            # 内置音色重建也失败了（网络不可达等），给出明确提示
+            return Response(
+                {"error": "内置四川话音色暂未就绪（网络不可用），请稍后重试或手动录制一段四川话音色"},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
 
     import hashlib
     import time as time_mod
@@ -848,6 +1188,21 @@ def dub_video_v2(request):
 
     # 路径配置
     from django.conf import settings as dj_settings
+
+    # 跨语言翻译（方言不翻译，直接交给方言发音人朗读）
+    # 克隆与 edge 两条链路都需要翻译后的文本
+    target_text = text
+    if language in _TRANSLATE_LANGS:
+        lang_label = _TRANSLATE_LANGS[language]
+        translate_prompt = f"将以下中文翻译成{lang_label}，只输出翻译结果：\n{text}"
+        try:
+            target_text = _call_deepseek(
+                translate_prompt,
+                f"翻译助手：将中文翻译成{lang_label}，只输出翻译结果。",
+                temperature=0.2, max_tokens=256,
+            )
+        except RuntimeError:
+            target_text = text
 
     if use_clone:
         # ===== 使用 GPT-SoVITS 音色克隆 =====
@@ -857,8 +1212,9 @@ def dub_video_v2(request):
             payload = {
                 "ref_audio_path": ref_audio_path,
                 "ref_text": ref_text,
-                "target_text": text,
+                "target_text": target_text,
                 "voice_name": voice_name,
+                "language": language,
             }
 
             resp = http_requests.post(
@@ -876,6 +1232,8 @@ def dub_video_v2(request):
 
                 with open(audio_path, "wb") as f:
                     f.write(resp.content)
+
+                _ensure_loudness(audio_path)
 
                 # 获取时长
                 duration = 0
@@ -908,26 +1266,19 @@ def dub_video_v2(request):
             # 克隆失败，回退 edge-tts
 
     # ===== 回退：使用 edge-tts =====
-    if use_clone and voice_name:
+    # 四川方言没有可用的 edge-tts 音色，克隆失败时不能静默回退到普通话
+    # 必须明确报错，让用户知道克隆服务挂了或参考音频有问题
+    if language == "sc":
+        return Response(
+            {"error": "四川话配音依赖 GPT-SoVITS 音色克隆，克隆服务暂不可用。请确认 9870/9880 服务已启动"},
+            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+
+    if use_clone and voice_name and language == "zh":
         # 原本要使用克隆音色但克隆失败 → 根据 voice_name 选不同的 edge-tts 音色
         voice = _pick_edge_voice_for_clone(voice_name)
     else:
         voice = _DUB_VOICES.get(language, "zh-CN-XiaoxiaoNeural")
-
-    # 跨语言翻译
-    target_text = text
-    if language != "zh":
-        lang_names = {"en": "英文", "yue": "粤语", "ja": "日语"}
-        lang_label = lang_names.get(language, language)
-        translate_prompt = f"将以下中文翻译成{lang_label}，只输出翻译结果：\n{text}"
-        try:
-            target_text = _call_deepseek(
-                translate_prompt,
-                f"翻译助手：将中文翻译成{lang_label}，只输出翻译结果。",
-                temperature=0.2, max_tokens=256,
-            )
-        except RuntimeError:
-            target_text = text
 
     safe = hashlib.md5((target_text + language).encode()).hexdigest()[:12]
     audio_name = f"dub_{safe}_{language}_{int(time_mod.time())}.mp3"
@@ -937,14 +1288,28 @@ def dub_video_v2(request):
         import edge_tts
         asyncio.run(edge_tts.Communicate(target_text, voice).save(str(audio_path)))
     except Exception as e:
-        return Response({"error": f"语音合成失败: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        edge_err = e
+        # 方言发音人不可用时退回标准普通话；其他语种不退回中文
+        if voice.startswith("zh-"):
+            try:
+                asyncio.run(
+                    edge_tts.Communicate(target_text, "zh-CN-XiaoxiaoNeural").save(str(audio_path))
+                )
+            except Exception as e2:
+                edge_err = e2
+        # edge-tts 整体不可用（网络受限）→ 用 Windows 自带语音离线合成
+        offline_name = f"dub_{safe}_{language}_{int(time_mod.time())}.wav"
+        offline_path = DUB_DIR / offline_name
+        if not _sapi_tts(target_text, offline_path, language):
+            return Response(
+                {"error": f"语音合成失败: {str(edge_err)}"},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+        audio_name = offline_name
+        audio_path = offline_path
 
-    duration = 0
-    try:
-        from mutagen.mp3 import MP3
-        duration = int(MP3(str(audio_path)).info.length)
-    except Exception:
-        pass
+    _ensure_loudness(audio_path)
+    duration = _audio_duration(audio_path)
 
     audio_url = f"/api/video/dub-audio/{audio_name}"
     return Response({
